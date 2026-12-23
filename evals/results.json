@@ -3,18 +3,18 @@
   "modes": {
     "baseline": {
       "total_intents": 40,
-      "task_success_rate_pct": 80.0,
+      "task_success_rate_pct": 65.0,
       "constraint_violation_rate_pct": 0.0,
-      "avg_tool_calls": 3.27,
-      "avg_latency_ms": 69.04,
+      "avg_tool_calls": 31.45,
+      "avg_latency_ms": 433.17,
       "llm_tokens_and_cost": "0 tokens / $0.00 (deterministic fallback mode; no external LLM key)"
     },
     "enhanced": {
       "total_intents": 40,
-      "task_success_rate_pct": 82.5,
+      "task_success_rate_pct": 80.0,
       "constraint_violation_rate_pct": 0.0,
-      "avg_tool_calls": 2.98,
-      "avg_latency_ms": 98.23,
+      "avg_tool_calls": 9.53,
+      "avg_latency_ms": 119.05,
       "llm_tokens_and_cost": "0 tokens / $0.00 (deterministic fallback mode; no external LLM key)"
     }
   },

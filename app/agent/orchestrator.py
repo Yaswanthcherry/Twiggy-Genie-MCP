@@ -7,14 +7,18 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.agent.gemini_llm import build_system_instruction, call_gemini_generate_content
+from app.agent.gemini_llm import (
+    build_system_instruction,
+    call_gemini_generate_content,
+    trim_search_restaurants_payload,
+)
 from app.agent.language_normalizer import NormalizedInput, normalize_user_input
 from app.agent.mcp_client import MCPHttpClient, MCPToolError
 from app.agent.rewriter import RewrittenPrompt, rewrite_with_context
 from app.agent.router import route_intent
 from app.agent.state import AgentState, ChatMessage, ConversationSession, session_store
 from app.config import settings
-from app.models import CartItem, Order, User, UserProfile, utcnow
+from app.models import CartItem, Dish, Order, OrderStatus, Restaurant, User, UserProfile, utcnow
 from app.safety.policy_engine import invalidate_pending_confirmations
 from app.services.commerce_service import get_or_create_cart, view_cart_service
 
@@ -22,6 +26,87 @@ from app.services.commerce_service import get_or_create_cart, view_cart_service
 class AgentEvent(BaseModel):
     event: str
     data: dict[str, Any]
+
+
+def _build_order_memory(
+    db: Session,
+    order_id: str,
+    restaurant_id: str,
+    items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    rest = db.get(Restaurant, restaurant_id)
+    rest_name = rest.name if rest else restaurant_id
+    return {
+        "order_id": order_id,
+        "restaurant_id": restaurant_id,
+        "restaurant_name": rest_name,
+        "items": items,
+    }
+
+
+def _populate_recent_order_memory(
+    db: Session,
+    session: ConversationSession,
+    past_orders: list[Order],
+) -> None:
+    for o in past_orders:
+        items = [
+            {
+                "dish_id": it.dish_id,
+                "dish_name": it.dish_name_snapshot,
+                "quantity": it.quantity,
+            }
+            for it in (getattr(o, "items", []) or [])
+        ]
+        if o.status == OrderStatus.CANCELLED and session.recent_cancelled_order is None:
+            session.recent_cancelled_order = _build_order_memory(db, o.id, o.restaurant_id, items)
+        elif o.status != OrderStatus.CANCELLED and session.recent_placed_order is None:
+            session.recent_placed_order = _build_order_memory(db, o.id, o.restaurant_id, items)
+
+
+def _format_cart_mismatch_reply(
+    db: Session,
+    user: User,
+    requested_dish_id: str | None,
+    requested_rest_id: str | None,
+    reply_language: str,
+) -> str:
+    cart_view = view_cart_service(db, user)
+    cur_rest_id = cart_view.get("restaurant_id")
+    cur_rest = db.get(Restaurant, cur_rest_id) if cur_rest_id else None
+    cur_rest_name = cur_rest.name if cur_rest else (cur_rest_id or "another restaurant")
+    cur_items_desc = ", ".join(
+        f"{i['quantity']}x {i['dish_name']}" for i in cart_view.get("items", [])
+    ) or "items"
+
+    req_rest = db.get(Restaurant, requested_rest_id) if requested_rest_id else None
+    req_rest_name = req_rest.name if req_rest else (requested_rest_id or "the new restaurant")
+    req_dish = (
+        db.execute(
+            select(Dish).where(Dish.id == requested_dish_id, Dish.restaurant_id == requested_rest_id)
+        ).scalar_one_or_none()
+        if (requested_dish_id and requested_rest_id)
+        else None
+    )
+    req_dish_name = req_dish.name if req_dish else (requested_dish_id or "that dish")
+
+    if reply_language == "telugu_roman":
+        return (
+            f"Mee cart lo ippatike {cur_rest_name} nundi {cur_items_desc} unnayi. "
+            f"{req_rest_name} nundi {req_dish_name} add cheyalante mundu current cart clear cheyali. "
+            "Current cart clear cheymantara?"
+        )
+    if reply_language == "hinglish":
+        return (
+            f"Aapke cart mein pehle se {cur_rest_name} se {cur_items_desc} hai. "
+            f"{req_rest_name} se {req_dish_name} add karne ke liye pehle current cart clear karna hoga. "
+            "Kya main current cart clear kar doon?"
+        )
+    return (
+        f"Your cart currently has {cur_items_desc} from {cur_rest_name}, and you requested "
+        f"{req_dish_name} from {req_rest_name}. Carts can only contain items from one restaurant at a time. "
+        "Would you like me to clear your current cart first?"
+    )
 
 
 def _set_state(session: ConversationSession, new_state: AgentState) -> AgentEvent | None:
@@ -201,6 +286,8 @@ async def run_genie_turn(
 
     if use_rewriter_and_router:
         normalized = normalize_user_input(user_message)
+        # Always read fresh user profile from DB (never use stale cached diet/allergens)
+        db.expire_all()
         profile = db.get(UserProfile, user.id)
         past_orders = db.execute(
             select(Order)
@@ -210,6 +297,7 @@ async def run_genie_turn(
             .limit(10)
         ).scalars().all()
         rewritten = rewrite_with_context(user.id, normalized, profile, past_orders)
+        _populate_recent_order_memory(db, session, past_orders)
     else:
         from app.agent.rewriter import HardConstraints, SoftPreferences
 
@@ -229,6 +317,16 @@ async def run_genie_turn(
             system_instruction_summary=normalized.normalized_text,
         )
 
+    # 1a. Polite redirect when user asks to change diet/allergens/budget in chat
+    if use_rewriter_and_router and normalized.intent_action == "profile_redirect":
+        if ev := _set_state(session, AgentState.IDLE):
+            yield ev
+        for ev in _emit_reply(
+            "For your safety, dietary restrictions, allergens, and budget settings can be updated on the Orders & Profile page (/orders). Please update your profile there and I'll apply it immediately!"
+        ):
+            yield ev
+        return
+
     # 1b. Live Gemini LLM Tool-Calling Path (when GEMINI_API_KEY is configured)
     if use_rewriter_and_router and settings.is_gemini_enabled():
         try:
@@ -239,7 +337,7 @@ async def run_genie_turn(
                 contents.append({"role": role, "parts": [{"text": m.content}]})
 
             final_reply: str | None = None
-            for _ in range(6):
+            for _ in range(settings.MAX_TOOL_ITERATIONS):
                 gem_resp = await call_gemini_generate_content(contents, sys_instr)
                 candidates = gem_resp.get("candidates") or []
                 if not candidates:
@@ -274,6 +372,19 @@ async def run_genie_turn(
                         yield ev
 
                     if err is not None:
+                        if t_name == "add_to_cart" and "CART_RESTAURANT_MISMATCH" in err:
+                            if ev := _set_state(session, AgentState.CART_EDITING):
+                                yield ev
+                            mismatch_reply = _format_cart_mismatch_reply(
+                                db,
+                                user,
+                                t_args.get("dish_id"),
+                                t_args.get("restaurant_id"),
+                                normalized.reply_language,
+                            )
+                            for ev in _emit_reply(mismatch_reply):
+                                yield ev
+                            return
                         fn_response_parts.append(
                             {"functionResponse": {"name": t_name, "response": {"error": err}}}
                         )
@@ -296,11 +407,45 @@ async def run_genie_turn(
                         if t_name == "place_order" and res is not None:
                             session.last_order_id = res.get("order_id")
                             session.pending_confirmation_id = None
+                            session.recent_placed_order = _build_order_memory(
+                                db,
+                                res["order_id"],
+                                res["restaurant_id"],
+                                [
+                                    {
+                                        "dish_id": it["dish_id"],
+                                        "dish_name": it["dish_name_snapshot"],
+                                        "quantity": it["quantity"],
+                                    }
+                                    for it in res.get("items", [])
+                                ],
+                            )
                             if ev := _set_state(session, AgentState.ORDER_TRACKING):
                                 yield ev
+                        if t_name == "cancel_order" and res is not None:
+                            session.recent_cancelled_order = _build_order_memory(
+                                db,
+                                res["order_id"],
+                                res["restaurant_id"],
+                                [
+                                    {
+                                        "dish_id": it["dish_id"],
+                                        "dish_name": it["dish_name_snapshot"],
+                                        "quantity": it["quantity"],
+                                    }
+                                    for it in res.get("items", [])
+                                ],
+                            )
+                            if ev := _set_state(session, AgentState.COMPLETED):
+                                yield ev
 
+                        llm_res = (
+                            trim_search_restaurants_payload(res)
+                            if t_name == "search_restaurants" and res is not None
+                            else (res or {})
+                        )
                         fn_response_parts.append(
-                            {"functionResponse": {"name": t_name, "response": res or {}}}
+                            {"functionResponse": {"name": t_name, "response": llm_res}}
                         )
 
                 contents.append({"role": "user", "parts": fn_response_parts})
@@ -309,6 +454,11 @@ async def run_genie_turn(
                 for ev in _emit_reply(final_reply):
                     yield ev
                 return
+            for ev in _emit_reply(
+                "I reached the maximum tool-call steps for this turn. Please try a more specific dish or restaurant."
+            ):
+                yield ev
+            return
         except Exception as exc:
             # Graceful fallback to deterministic orchestrator if Gemini call fails
             yield AgentEvent(
@@ -350,6 +500,19 @@ async def run_genie_turn(
             session.last_order_id = order_res["order_id"]
             session.pending_confirmation_id = None
             session.requires_budget_reconfirm = False
+            session.recent_placed_order = _build_order_memory(
+                db,
+                order_res["order_id"],
+                order_res["restaurant_id"],
+                [
+                    {
+                        "dish_id": it["dish_id"],
+                        "dish_name": it["dish_name_snapshot"],
+                        "quantity": it["quantity"],
+                    }
+                    for it in order_res.get("items", [])
+                ],
+            )
             if ev := _set_state(session, AgentState.ORDER_TRACKING):
                 yield ev
 
@@ -446,6 +609,19 @@ async def run_genie_turn(
             for ev in _emit_reply(f"Could not cancel order: {err}"):
                 yield ev
             return
+        session.recent_cancelled_order = _build_order_memory(
+            db,
+            order_res["order_id"],
+            order_res["restaurant_id"],
+            [
+                {
+                    "dish_id": it["dish_id"],
+                    "dish_name": it["dish_name_snapshot"],
+                    "quantity": it["quantity"],
+                }
+                for it in order_res.get("items", [])
+            ],
+        )
         if ev := _set_state(session, AgentState.COMPLETED):
             yield ev
         for ev in _emit_reply(f"Order {order_res['order_id']} has been cancelled."):

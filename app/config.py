@@ -1,3 +1,4 @@
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -9,9 +10,15 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 60 * 24
 
-    # Background order-status simulator settings
+    # Comma-separated production origins (e.g. https://twiggy-genie.vercel.app)
+    ALLOWED_ORIGINS: str = ""
+
+    # Background order-status simulator settings (18s default so cancel_order can be tested live)
     ENABLE_ORDER_SIMULATOR: bool = True
-    ORDER_STATUS_INTERVAL_SECONDS: float = 5.0
+    ORDER_SIM_INTERVAL_SECONDS: float = Field(
+        default=18.0,
+        validation_alias=AliasChoices("ORDER_SIM_INTERVAL_SECONDS", "ORDER_STATUS_INTERVAL_SECONDS"),
+    )
 
     # Dataset path
     DATASET_DIR: str = "data/twiggy_genie_v1"
@@ -21,6 +28,7 @@ class Settings(BaseSettings):
     LLM_PROVIDER: str = "gemini"  # gemini | deterministic
     GEMINI_API_KEY: str | None = None
     GEMINI_MODEL: str = "gemini-2.5-flash"
+    MAX_TOOL_ITERATIONS: int = 6
     GROQ_API_KEY: str | None = None
     OPENAI_API_KEY: str | None = None
 
@@ -31,6 +39,15 @@ class Settings(BaseSettings):
             and bool(key)
             and key != "PASTE_YOUR_GEMINI_API_KEY_HERE"
         )
+
+    def cors_origins(self) -> list[str]:
+        origins = ["http://localhost:3000", "http://127.0.0.1:3000"]
+        if self.ALLOWED_ORIGINS:
+            for item in self.ALLOWED_ORIGINS.split(","):
+                cleaned = item.strip().rstrip("/")
+                if cleaned and cleaned not in origins:
+                    origins.append(cleaned)
+        return origins
 
 
 settings = Settings()

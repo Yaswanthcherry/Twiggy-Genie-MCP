@@ -41,6 +41,8 @@ class ConversationSession(BaseModel):
     pending_confirmation_id: str | None = None
     requires_budget_reconfirm: bool = False
     pending_suggestions: list[dict[str, Any]] = Field(default_factory=list)
+    recent_placed_order: dict[str, Any] | None = None
+    recent_cancelled_order: dict[str, Any] | None = None
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 

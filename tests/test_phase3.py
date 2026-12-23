@@ -402,3 +402,167 @@ def test_spicy_suggestions_exclude_desserts(client: TestClient):
         ).json()
         assert len(sess["pending_suggestions"]) > 0
         assert all(s["spice_level"] >= 3 for s in sess["pending_suggestions"])
+
+
+def test_nonveg_live_profile_sync(client: TestClient, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "deterministic")
+    token = _get_eval_token(client, diet="veg", allergens=[], city="Bengaluru", budget=2000)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Update profile to nonveg via PATCH /api/me/profile
+    upd = client.patch("/api/me/profile", headers=headers, json={"diet": "nonveg"})
+    assert upd.status_code == 200
+    assert upd.json()["diet"] == "nonveg"
+
+    # Must immediately allow nonveg dish (Chettinad Chicken at R001) instead of using stale veg
+    evs = _chat(client, token, "Order Chettinad Chicken from R001")
+    assert not any(e == "guardrail_blocked" for e, _ in evs)
+    cart_ev = next((d["cart"] for e, d in evs if e == "cart_update"), None)
+    assert cart_ev is not None
+    assert "chettinad chicken" in cart_ev["items"][0]["dish_name"].lower()
+
+
+def test_max_tool_iterations_guard(client: TestClient, monkeypatch):
+    from app.config import settings
+    from app.agent import orchestrator
+
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key-for-mock")
+    monkeypatch.setattr(settings, "MAX_TOOL_ITERATIONS", 3)
+
+    async def endless_tool_loop(_contents, _sys):
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"functionCall": {"name": "view_cart", "args": {}}}
+                        ]
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr(orchestrator, "call_gemini_generate_content", endless_tool_loop)
+
+    token = _get_eval_token(client, diet="veg", allergens=[], city="Bengaluru", budget=1000)
+    evs = _chat(client, token, "show me something")
+    tool_calls = [d for e, d in evs if e == "tool_call"]
+    assert len(tool_calls) == 3
+    done = next(d for e, d in evs if e == "done")
+    assert "maximum tool-call steps" in done["reply"].lower()
+
+
+def test_profile_change_in_chat_redirects_to_orders(client: TestClient, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "deterministic")
+    token = _get_eval_token(client, diet="veg", allergens=[], city="Bengaluru", budget=1000)
+    evs = _chat(client, token, "change my diet to nonveg")
+    assert not any(e == "tool_call" and d["tool"] == "search_restaurants" for e, d in evs)
+    done = next(d for e, d in evs if e == "done")
+    assert "/orders" in done["reply"]
+    assert "orders & profile" in done["reply"].lower()
+
+
+def test_cart_restaurant_mismatch_stops_immediately(client: TestClient, db_session, monkeypatch):
+    from app.config import settings
+    from app.agent import orchestrator
+
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "deterministic")
+    token = _get_eval_token(client, diet="veg", allergens=[], city="Bengaluru", budget=2000)
+
+    # First add D0001 from R001
+    evs1 = _chat(client, token, "Order D0001 from R001")
+    sid = next(d["session_id"] for e, d in evs1 if e == "done")
+
+    # Find a veg dish in a different open restaurant
+    other_dish = db_session.execute(
+        select(Dish)
+        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+        .where(Restaurant.is_open.is_(True), Restaurant.id != "R001", Dish.diet_type == "veg")
+    ).scalars().first()
+    assert other_dish is not None
+
+    # Switch to mocked Gemini mode attempting add_to_cart on the second restaurant
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key-for-mock")
+    monkeypatch.setattr(settings, "MAX_TOOL_ITERATIONS", 6)
+
+    async def mismatch_call(_contents, _sys):
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "functionCall": {
+                                    "name": "add_to_cart",
+                                    "args": {
+                                        "dish_id": other_dish.id,
+                                        "restaurant_id": other_dish.restaurant_id,
+                                        "quantity": 1,
+                                    },
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr(orchestrator, "call_gemini_generate_content", mismatch_call)
+
+    evs2 = _chat(client, token, f"add {other_dish.name}", session_id=sid)
+    tool_calls = [d for e, d in evs2 if e == "tool_call"]
+    assert len(tool_calls) == 1  # stopped immediately, did NOT loop 6 times
+    done2 = next(d for e, d in evs2 if e == "done")
+    assert "maximum tool-call steps" not in done2["reply"].lower()
+    assert "clear" in done2["reply"].lower()
+    assert other_dish.name.lower() in done2["reply"].lower()
+
+
+def test_recent_cancelled_order_memory_in_context(client: TestClient, monkeypatch):
+    from app.config import settings
+    from app.agent.gemini_llm import build_system_instruction
+    from app.agent.language_normalizer import normalize_user_input
+    from app.agent.rewriter import HardConstraints, RewrittenPrompt, SoftPreferences
+    from app.agent.state import session_store
+
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "deterministic")
+    token = _get_eval_token(client, diet="veg", allergens=[], city="Bengaluru", budget=2000)
+
+    evs1 = _chat(client, token, "Order D0001 from R001")
+    sid = next(d["session_id"] for e, d in evs1 if e == "done")
+    _chat(client, token, "yes", session_id=sid)
+    _chat(client, token, "cancel order", session_id=sid)
+
+    sess_resp = client.get(
+        f"/api/agent/sessions/{sid}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert sess_resp.status_code == 200
+    sess_data = sess_resp.json()
+    cancelled = sess_data["recent_cancelled_order"]
+    assert cancelled is not None
+    assert cancelled["restaurant_id"] == "R001"
+    assert cancelled["items"][0]["dish_id"] == "D0001"
+
+    # Verify build_system_instruction includes recent_cancelled_order
+    sess_obj = session_store.get_for_user(sess_data["user_id"], sid)
+    assert sess_obj is not None
+    sys_prompt = build_system_instruction(
+        RewrittenPrompt(
+            user_id=sess_data["user_id"],
+            normalized_query="add cancelled dish",
+            hard_constraints=HardConstraints(),
+            soft_preferences=SoftPreferences(),
+            system_instruction_summary="",
+        ),
+        normalize_user_input("ippudu indaka cancel chesina spicy dish add chey"),
+        sess_obj,
+    )
+    assert "D0001" in sys_prompt
+    assert "R001" in sys_prompt

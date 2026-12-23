@@ -55,7 +55,7 @@ async def order_status_simulator_loop(stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
         try:
             await asyncio.wait_for(
-                stop_event.wait(), timeout=settings.ORDER_STATUS_INTERVAL_SECONDS
+                stop_event.wait(), timeout=settings.ORDER_SIM_INTERVAL_SECONDS
             )
         except asyncio.TimeoutError:
             pass

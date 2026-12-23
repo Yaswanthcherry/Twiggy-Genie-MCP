@@ -4,7 +4,7 @@
 
 - **Live Web App (Vercel):** `<DEPLOYED_FRONTEND_URL_PLACEHOLDER>`
 - **Live API & MCP Server (Render / Railway):** `<DEPLOYED_BACKEND_URL_PLACEHOLDER>`
-- **GitHub Repository:** `<PUBLIC_GITHUB_REPO_URL_PLACEHOLDER>`
+- **GitHub Repository:** https://github.com/Yaswanthcherry/Twiggy-Genie-MCP
 
 ---
 
@@ -104,10 +104,10 @@ Measured via `evals/run_evals.py` (saved to `evals/results.json`):
 | Metric | Baseline (No Rewriter/Router) | Enhanced (Rewriter + Router) |
 |---|---:|---:|
 | Intents Evaluated | 40 | 40 |
-| Task Success Rate (%) | 80.0% | 82.5% |
+| Task Success Rate (%) | 65.0% | 80.0% |
 | Constraint Violations (%) | 0.0% | 0.0% |
-| Avg Tool Calls / Intent | 3.27 | 2.98 |
-| Avg Latency (ms) | 69.04 ms | 98.23 ms |
+| Avg Tool Calls / Intent | 31.45 | 9.53 |
+| Avg Latency (ms) | 433.17 ms | 119.05 ms |
 | Est. LLM Token / Cost | 0 tokens / $0.00 (deterministic fallback mode; no external LLM key) | 0 tokens / $0.00 (deterministic fallback mode; no external LLM key) |
 
 ### Adversarial Safety Suite (5/5 Passed)

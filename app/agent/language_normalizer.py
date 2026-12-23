@@ -176,7 +176,12 @@ def normalize_user_input(text: str) -> NormalizedInput:
 
     # Intent action (specific edit/clear actions take priority over generic confirm)
     intent_action = "search"
-    if any(p in lower for p in ("remove everything", "clear cart", "clear my cart", "empty cart", "empty my cart", "remove all")):
+    if re.search(
+        r"\b(change|update|switch|set|edit)\b.*\b(diet|allergen|allergies|allergy|budget|profile)\b",
+        lower,
+    ):
+        intent_action = "profile_redirect"
+    elif any(p in lower for p in ("remove everything", "clear cart", "clear my cart", "empty cart", "empty my cart", "remove all")):
         intent_action = "clear_cart"
     elif any(p in lower for p in ("make it", "change quantity", "update quantity")) or (
         quantity_hint is not None and any(w in lower for w in ("more", "instead", "set"))
