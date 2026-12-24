@@ -181,7 +181,13 @@ def normalize_user_input(text: str) -> NormalizedInput:
         lower,
     ):
         intent_action = "profile_redirect"
-    elif any(p in lower for p in ("remove everything", "clear cart", "clear my cart", "empty cart", "empty my cart", "remove all")):
+    elif (
+        any(p in lower for p in ("remove everything", "clear cart", "clear my cart", "empty cart", "empty my cart", "remove all"))
+        or (
+            "order" not in lower
+            and re.search(r"\b(clear|empty|remove|delete)\b.*\b(cart|everything|all|items?)\b", lower)
+        )
+    ):
         intent_action = "clear_cart"
     elif any(p in lower for p in ("make it", "change quantity", "update quantity")) or (
         quantity_hint is not None and any(w in lower for w in ("more", "instead", "set"))

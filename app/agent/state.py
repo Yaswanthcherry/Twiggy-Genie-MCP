@@ -43,6 +43,7 @@ class ConversationSession(BaseModel):
     pending_suggestions: list[dict[str, Any]] = Field(default_factory=list)
     recent_placed_order: dict[str, Any] | None = None
     recent_cancelled_order: dict[str, Any] | None = None
+    pending_cart_clear_and_add: dict[str, Any] | None = None
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 

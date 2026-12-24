@@ -109,6 +109,33 @@ def _format_cart_mismatch_reply(
     )
 
 
+def _clear_user_cart_in_db(
+    db: Session,
+    user: User,
+    session: ConversationSession,
+) -> dict[str, Any]:
+    cart = get_or_create_cart(db, user.id)
+    for item in list(cart.items):
+        db.delete(item)
+    cart.restaurant_id = None
+    cart.version += 1
+    cart.updated_at = utcnow()
+    invalidate_pending_confirmations(db, cart.id)
+    db.commit()
+
+    session.pending_confirmation_id = None
+    session.requires_budget_reconfirm = False
+    session.last_dish_id = None
+    session.last_dish_name = None
+    session.last_restaurant_id = None
+    session.pending_suggestions = []
+    session.pending_cart_clear_and_add = None
+
+    cart_res = view_cart_service(db, user)
+    session.active_cart_snapshot = cart_res
+    return cart_res
+
+
 def _set_state(session: ConversationSession, new_state: AgentState) -> AgentEvent | None:
     if session.state == new_state:
         return None
@@ -327,6 +354,85 @@ async def run_genie_turn(
             yield ev
         return
 
+    # 1a-bis. Deterministic clear_cart (never let LLM hallucinate clearing without DB mutation)
+    if normalized.intent_action == "clear_cart":
+        if ev := _set_state(session, AgentState.CART_EDITING):
+            yield ev
+        cart_res = _clear_user_cart_in_db(db, user, session)
+        yield AgentEvent(event="cart_update", data={"cart": cart_res})
+        if ev := _set_state(session, AgentState.IDLE):
+            yield ev
+        for ev in _emit_reply("Your cart has been cleared."):
+            yield ev
+        return
+
+    # 1a-ter. Deterministic resolution of pending_cart_clear_and_add after CART_RESTAURANT_MISMATCH
+    if session.pending_cart_clear_and_add is not None:
+        pending_add = session.pending_cart_clear_and_add
+        if normalized.is_affirmative:
+            if ev := _set_state(session, AgentState.CART_EDITING):
+                yield ev
+            cleared_cart = _clear_user_cart_in_db(db, user, session)
+            yield AgentEvent(event="cart_update", data={"cart": cleared_cart})
+
+            evs, cart_res, err = await _call_mcp_and_emit(
+                mcp,
+                "add_to_cart",
+                {
+                    "dish_id": pending_add["dish_id"],
+                    "restaurant_id": pending_add["restaurant_id"],
+                    "quantity": int(pending_add.get("quantity") or 1),
+                },
+            )
+            for ev in evs:
+                yield ev
+            if err:
+                for ev in _emit_reply(f"Blocked by safety/commerce policy: {err}"):
+                    yield ev
+                return
+
+            session.last_restaurant_id = pending_add["restaurant_id"]
+            session.last_dish_id = pending_add["dish_id"]
+            if cart_res and cart_res.get("items"):
+                session.last_dish_name = cart_res["items"][-1]["dish_name"]
+            session.active_cart_snapshot = cart_res
+            yield AgentEvent(event="cart_update", data={"cart": cart_res})
+
+            if ev := _set_state(session, AgentState.PREVIEW_READY):
+                yield ev
+            evs, prev_res, err = await _call_mcp_and_emit(mcp, "preview_order", {})
+            for ev in evs:
+                yield ev
+            if err:
+                for ev in _emit_reply(f"Added item, but preview failed: {err}"):
+                    yield ev
+                return
+
+            session.pending_confirmation_id = prev_res["confirmation_id"]
+            session.requires_budget_reconfirm = bool(prev_res["requires_budget_reconfirm"])
+            if ev := _set_state(session, AgentState.AWAITING_CONFIRMATION):
+                yield ev
+            yield AgentEvent(event="confirmation_required", data=prev_res)
+
+            items_desc = ", ".join(f"{i['quantity']}x {i['dish_name']}" for i in cart_res["items"])
+            reply = (
+                f"Cleared your previous cart and added {items_desc}. "
+                f"Total: ₹{prev_res['total_amount']:.2f}, ETA: {prev_res['eta_minutes']} mins. "
+                f"Reply 'yes' to place your order."
+            )
+            for ev in _emit_reply(reply):
+                yield ev
+            return
+        elif normalized.is_negative or normalized.intent_action == "cancel":
+            session.pending_cart_clear_and_add = None
+            if ev := _set_state(session, AgentState.IDLE):
+                yield ev
+            for ev in _emit_reply("Okay, I kept your current cart as is."):
+                yield ev
+            return
+        else:
+            session.pending_cart_clear_and_add = None
+
     # 1b. Live Gemini LLM Tool-Calling Path (when GEMINI_API_KEY is configured)
     if use_rewriter_and_router and settings.is_gemini_enabled():
         try:
@@ -375,6 +481,11 @@ async def run_genie_turn(
                         if t_name == "add_to_cart" and "CART_RESTAURANT_MISMATCH" in err:
                             if ev := _set_state(session, AgentState.CART_EDITING):
                                 yield ev
+                            session.pending_cart_clear_and_add = {
+                                "restaurant_id": t_args.get("restaurant_id"),
+                                "dish_id": t_args.get("dish_id"),
+                                "quantity": int(t_args.get("quantity") or 1),
+                            }
                             mismatch_reply = _format_cart_mismatch_reply(
                                 db,
                                 user,
@@ -918,6 +1029,18 @@ async def run_genie_turn(
     for ev in evs:
         yield ev
     if err:
+        if "CART_RESTAURANT_MISMATCH" in err:
+            session.pending_cart_clear_and_add = {
+                "restaurant_id": chosen_rest_id,
+                "dish_id": chosen_dish_id,
+                "quantity": qty,
+            }
+            mismatch_reply = _format_cart_mismatch_reply(
+                db, user, chosen_dish_id, chosen_rest_id, normalized.reply_language
+            )
+            for ev in _emit_reply(mismatch_reply):
+                yield ev
+            return
         for ev in _emit_reply(f"Blocked by safety/commerce policy: {err}"):
             yield ev
         return

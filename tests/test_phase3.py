@@ -566,3 +566,81 @@ def test_recent_cancelled_order_memory_in_context(client: TestClient, monkeypatc
     )
     assert "D0001" in sys_prompt
     assert "R001" in sys_prompt
+
+
+def test_clear_cart_phrase_and_mismatch_yes_clears_and_adds(client: TestClient, db_session, monkeypatch):
+    from app.config import settings
+    from app.agent import orchestrator
+
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "deterministic")
+    token = _get_eval_token(client, diet="veg", allergens=[], city="Bengaluru", budget=2000)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # 1. Add D0001 from R001
+    evs1 = _chat(client, token, "Order D0001 from R001")
+    sid = next(d["session_id"] for e, d in evs1 if e == "done")
+
+    # 2. Switch to Gemini mode (mocked) and test "i told you to clear the item in my cart"
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key-for-mock")
+
+    async def should_not_be_called(_contents, _sys):
+        raise AssertionError("Gemini should not be called for deterministic clear_cart")
+
+    monkeypatch.setattr(orchestrator, "call_gemini_generate_content", should_not_be_called)
+
+    evs_clear = _chat(client, token, "i told you to clear the item in my cart", session_id=sid)
+    cart_cleared = next(d["cart"] for e, d in evs_clear if e == "cart_update")
+    assert cart_cleared["items"] == []
+    assert client.get("/api/cart", headers=headers).json()["items"] == []
+
+    # 3. Re-add D0001 from R001, then trigger CART_RESTAURANT_MISMATCH for another open restaurant
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "deterministic")
+    _chat(client, token, "Order D0001 from R001", session_id=sid)
+
+    other_dish = db_session.execute(
+        select(Dish)
+        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+        .where(Restaurant.is_open.is_(True), Restaurant.id != "R001", Dish.diet_type == "veg")
+    ).scalars().first()
+    assert other_dish is not None
+
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
+
+    async def mismatch_call(_contents, _sys):
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "functionCall": {
+                                    "name": "add_to_cart",
+                                    "args": {
+                                        "dish_id": other_dish.id,
+                                        "restaurant_id": other_dish.restaurant_id,
+                                        "quantity": 1,
+                                    },
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr(orchestrator, "call_gemini_generate_content", mismatch_call)
+    evs_mismatch = _chat(client, token, f"add {other_dish.name}", session_id=sid)
+    assert "clear" in next(d["reply"] for e, d in evs_mismatch if e == "done").lower()
+
+    # 4. Reply "yes" -> must deterministically clear R001 cart, add other_dish, and preview_order!
+    monkeypatch.setattr(orchestrator, "call_gemini_generate_content", should_not_be_called)
+    evs_yes = _chat(client, token, "yes", session_id=sid)
+    assert not any(e == "guardrail_blocked" for e, _ in evs_yes)
+    cart_after = client.get("/api/cart", headers=headers).json()
+    assert cart_after["restaurant_id"] == other_dish.restaurant_id
+    assert len(cart_after["items"]) == 1
+    assert cart_after["items"][0]["dish_id"] == other_dish.id
+    done_yes = next(d for e, d in evs_yes if e == "done")
+    assert done_yes["state"] == "AWAITING_CONFIRMATION"
+    assert done_yes["pending_confirmation_id"] is not None
